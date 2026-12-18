@@ -193,7 +193,36 @@ def send_tg_photo(token, chat_id, photo_path, caption, parse_mode='HTML'):
         log(f"Telegram 图片通知异常: {e}", "ERROR")
 
 # 页面元素提取
+def _h2p_info(page):
+    """新版 SPA 页面信息提取: Service ID / Expires in / Scheduled removal"""
+    try:
+        raw = page.run_js("""return (()=>{
+            const out = {};
+            const ps = [...document.querySelectorAll('p')];
+            const t = e => (e.innerText || '').replace(/\\s+/g, ' ').trim();
+            const byText = re => ps.find(p => re.test(t(p)));
+            const lab = byText(/^Expires in$/i);
+            if (lab && lab.nextElementSibling) out.expire = t(lab.nextElementSibling);
+            const rem = byText(/Scheduled removal/i);
+            if (rem) out.removal = t(rem).replace(/^.*?:\\s*/, '');
+            const sid = byText(/^Service ID$/i);
+            if (sid && sid.nextElementSibling) out.name = t(sid.nextElementSibling);
+            if (!out.name) {
+                const h1 = document.querySelector('h1');
+                if (h1) out.name = t(h1);
+            }
+            return JSON.stringify(out);
+        })()""")
+        import json as _json
+        return _json.loads(raw or "{}")
+    except Exception:
+        return {}
+
+
 def get_server_name(page):
+    info = _h2p_info(page)
+    if info.get("name"):
+        return info["name"]
     try:
         ele = page.ele('#serverName', timeout=2)
         if ele:
@@ -203,6 +232,9 @@ def get_server_name(page):
     return "未知"
 
 def get_expire_time(page):
+    info = _h2p_info(page)
+    if info.get("expire"):
+        return info["expire"]
     try:
         ele = page.ele('#expireDate', timeout=2)
         if ele:
@@ -647,91 +679,141 @@ def renew_single_url(url, attempt_idx: int = 0):
                 time.sleep(random.uniform(1.0, 2.0))
 
                 log("打开续期弹窗...")
-                renew_btn1 = page.ele('xpath://button[contains(text(), "Renew server")]', timeout=3)
-                if renew_btn1:
-                    try:
-                        renew_btn1.click()
-                    except Exception:
-                        renew_btn1.click(by_js=True)
-                else:
-                    page.run_js(
-                        "document.querySelectorAll('button').forEach(b => "
-                        "{if(b.textContent.includes('Renew server')) b.click();});"
-                    )
-                time.sleep(3)
 
-                for _ in range(8):
-                    if (page.ele('text:Expires in:', timeout=0.5)
-                            or page.ele('text:Deletes on:', timeout=0.5)):
+                def _click_renew_server_btn():
+                    """点页面上的 Renew Server 按钮(新版文案 Renew Server, 大小写不敏感)"""
+                    b = page.ele(
+                        'xpath://button[contains(translate(normalize-space(.), '
+                        '"ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "renew server")]',
+                        timeout=3,
+                    )
+                    if b:
+                        try:
+                            b.click()
+                        except Exception:
+                            try:
+                                b.click(by_js=True)
+                            except Exception:
+                                pass
+                        return True
+                    try:
+                        return bool(page.run_js(
+                            "return (()=>{const b=[...document.querySelectorAll('button')]"
+                            ".find(x=>/renew server/i.test((x.innerText||'').trim()));"
+                            "if(b){b.click();return true}return false})()"
+                        ))
+                    except Exception:
+                        return False
+
+                def _renew_modal_open():
+                    try:
+                        if page.ele('text:Verify to renew server', timeout=0.5):
+                            return True
+                        if page.ele('xpath://button[contains(normalize-space(.), "Confirm Renewal")]', timeout=0.5):
+                            return True
+                    except Exception:
+                        pass
+                    return False
+
+                _click_renew_server_btn()
+                for _ in range(15):
+                    if _renew_modal_open():
                         break
                     time.sleep(1)
 
-                renew_btn2 = page.ele('xpath://button[contains(text(), "Renew server")]', timeout=2)
-                if renew_btn2:
+                if not _renew_modal_open():
+                    log("弹窗没出来，再点一次 Renew Server", "WARN")
+                    _click_renew_server_btn()
+                    for _ in range(10):
+                        if _renew_modal_open():
+                            break
+                        time.sleep(1)
+
+                if not _renew_modal_open():
+                    failure_reason = "续期弹窗未出现(页面结构可能又改了)"
+                    break
+
+                # 等弹窗里的 reCAPTCHA v2 加载
+                anchor_frame = None
+                for _ in range(12):
+                    anchor_frame = find_recaptcha_frame(page, "anchor")
+                    if anchor_frame:
+                        break
+                    time.sleep(1)
+
+                if anchor_frame:
+                    log("启动 reCAPTCHA 音频破解...")
                     try:
-                        renew_btn2.click()
-                    except Exception:
-                        renew_btn2.click(by_js=True)
-                time.sleep(random.uniform(7, 10))
+                        solved = solve_recaptcha(page)
+                    except CaptchaBlocked:
+                        log("IP 被封锁，使用 WARP 去重轮换后重试", "WARN")
+                        failure_reason = "IP 被 reCAPTCHA 封锁"
+                        try:
+                            page.quit()
+                        except Exception:
+                            pass
+                        page = None
+                        if attempt < MAX_RENEW_RETRIES_PER_URL:
+                            # ✅ 去重轮换：传入当前尝试序号
+                            get_warp_manager().rotate_ip(attempt_idx=attempt - 1)
+                            continue
+                        break
+                    except Exception as e:
+                        log(f"reCAPTCHA 异常: {e}", "ERROR")
+                        failure_reason = f"reCAPTCHA 异常: {e}"
+                        break
 
-                # reCAPTCHA 破解
-                anchor_frame = find_recaptcha_frame(page, "anchor")
-                if not anchor_frame:
-                    log("未检测到 reCAPTCHA，检查是否已直接成功")
-                    new_expire = get_expire_time(page)
-                    if new_expire != old_expire and new_expire != "未知":
-                        success = True
-                    else:
-                        failure_reason = "未找到 reCAPTCHA 验证码区域"
-                    break
-
-                log("启动 reCAPTCHA 音频破解...")
-                try:
-                    solved = solve_recaptcha(page)
-                except CaptchaBlocked:
-                    log("IP 被封锁，使用 WARP 去重轮换后重试", "WARN")
-                    failure_reason = "IP 被 reCAPTCHA 封锁"
-                    try:
-                        page.quit()
-                    except Exception:
-                        pass
-                    page = None
-                    if attempt < MAX_RENEW_RETRIES_PER_URL:
-                        # ✅ 去重轮换：传入当前尝试序号
-                        get_warp_manager().rotate_ip(attempt_idx=attempt - 1)
-                        continue
-                    break
-                except Exception as e:
-                    log(f"reCAPTCHA 异常: {e}", "ERROR")
-                    failure_reason = f"reCAPTCHA 异常: {e}"
-                    break
-
-                if not solved:
-                    failure_reason = "未通过 reCAPTCHA 验证"
-                    break
-
-                log("点击最终 Renew 按钮")
-                final_btn = page.ele(
-                    'xpath://button[normalize-space(text())="Renew"]', timeout=3
-                )
-                if final_btn:
-                    try:
-                        final_btn.click()
-                    except Exception:
-                        final_btn.click(by_js=True)
-                    time.sleep(10)
-                    new_expire = get_expire_time(page)
-                    if new_expire != old_expire and new_expire != "未知":
-                        log(f"到期时间已更新: {old_expire} -> {new_expire}")
-                        success = True
-                    else:
-                        page_text = (page.html or "").lower()
-                        if any(w in page_text for w in ["successfully", "renewed"]):
-                            success = True
-                        else:
-                            failure_reason = "续期后未检测到成功标志"
+                    if not solved:
+                        failure_reason = "未通过 reCAPTCHA 验证"
+                        break
                 else:
-                    failure_reason = "找不到最终 Renew 按钮"
+                    log("弹窗内没有 reCAPTCHA，直接确认")
+
+                log("点击 Confirm Renewal")
+                confirm_btn = page.ele(
+                    'xpath://button[contains(normalize-space(.), "Confirm Renewal")]', timeout=3
+                )
+                if not confirm_btn:
+                    confirm_btn = page.ele('xpath://button[contains(normalize-space(.), "Confirm")]', timeout=2)
+                if not confirm_btn:
+                    failure_reason = "找不到 Confirm Renewal 按钮"
+                    break
+                try:
+                    confirm_btn.click()
+                except Exception:
+                    confirm_btn.click(by_js=True)
+
+                # 等结果: 新版成功提示 "Server renewed successfully."
+                ok_text = False
+                err_text = ""
+                for _ in range(30):
+                    time.sleep(1)
+                    try:
+                        body_txt = page.ele('tag:body').text or ""
+                    except Exception:
+                        body_txt = ""
+                    low = body_txt.lower()
+                    if "renewed successfully" in low or "server renewed" in low:
+                        ok_text = True
+                        break
+                    for bad in ("renewal failed", "failed to renew", "try again later", "too many attempts"):
+                        if bad in low:
+                            err_text = bad
+                            break
+                    if err_text:
+                        break
+                new_expire = get_expire_time(page)
+                if ok_text:
+                    log(f"续期成功: {old_expire} -> {new_expire}")
+                    success = True
+                elif err_text:
+                    failure_reason = f"服务器返回: {err_text}"
+                else:
+                    page_text = (page.html or "").lower()
+                    if any(w in page_text for w in ["successfully", "renewed"]):
+                        success = True
+                    else:
+                        failure_reason = "续期后未检测到成功标志"
                 break
 
             except Exception as e:
